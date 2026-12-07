@@ -60,6 +60,7 @@
 ### 模型架构与推理能力
 
 - [SkillRT: Compiling Skills for Efficient Execution Everywhere](Papers/05_Model_Architecture_and_Reasoning/Agents/SkVM/skillrt.md)
+- [MiniMax-M4: Scaling Model Intelligence Under Compute Constraints](Papers/05_Model_Architecture_and_Reasoning/MiniMax-M4/minimax-m4.md)
 - [DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence](Papers/05_Model_Architecture_and_Reasoning/DeepSeek-V4/deepseek-v4.md)
 - [Distilling the Knowledge in a Neural Network](Papers/05_Model_Architecture_and_Reasoning/Knowledge-Distillation/distilling-the-knowledge-in-a-neural-network.md)
 

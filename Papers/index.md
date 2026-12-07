@@ -1,6 +1,6 @@
 # 论文归档
 
-共 **348 个分类条目**：已读 82，待读 266。
+共 **349 个分类条目**：已读 82，待读 267。
 
 按研究主题保存论文阅读笔记和论文清单；源码实践见[项目归档](../Projects/index.md)，原理和课程见[基础归档](../Foundations/index.md)。
 
@@ -13,7 +13,7 @@
 | [推理与 KV Cache](02_Inference_and_KV_Cache/index.md) | 48 | 8 | 40 |
 | [分布式训练与 MoE](03_Distributed_Training_and_MoE/index.md) | 56 | 9 | 47 |
 | [GPU 编译与性能](04_GPU_Compiler_and_Performance/index.md) | 64 | 30 | 34 |
-| [模型架构与推理能力](05_Model_Architecture_and_Reasoning/index.md) | 108 | 4 | 104 |
+| [模型架构与推理能力](05_Model_Architecture_and_Reasoning/index.md) | 109 | 4 | 105 |
 | [计算基础](06_Computing_Foundations/index.md) | 18 | 15 | 3 |
 | [教材与技术参考](07_Books_and_Technical_References/index.md) | 0 | 0 | 0 |
 | [量化](08_Quantization/index.md) | 10 | 0 | 10 |

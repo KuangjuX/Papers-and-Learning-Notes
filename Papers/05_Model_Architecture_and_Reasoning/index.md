@@ -4,12 +4,13 @@
 
 神经网络基础、模型架构、优化与对齐、Agent、能力与安全评测。
 
-共 108 个清单条目；已读 4，待读 104。
+共 109 个清单条目；已读 4，待读 105。
 
 ## 本地笔记
 
 - [Agent 系统](Agents/index.md)
 - [SkillRT: Compiling Skills for Efficient Execution Everywhere](Agents/SkVM/skillrt.md)
+- [MiniMax-M4: Scaling Model Intelligence Under Compute Constraints](MiniMax-M4/minimax-m4.md)
 - [DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence](DeepSeek-V4/deepseek-v4.md)
 - [Distilling the Knowledge in a Neural Network](Knowledge-Distillation/distilling-the-knowledge-in-a-neural-network.md)
 
@@ -118,6 +119,7 @@
 | ⬜ | **Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality** | [ICML'24](https://proceedings.mlr.press/v235/dao24a.html) | 建立 attention 与结构化状态空间的对偶关系，导出 Mamba-2 及高效分块算法 | [Paper](https://arxiv.org/abs/2405.21060) |
 | ⬜ | **xLSTM: Extended Long Short-Term Memory** | [NeurIPS'24](https://proceedings.neurips.cc/paper_files/paper/2024/hash/c2ce2f2701c10a2b2f2ea0bfa43cfaa3-Abstract-Conference.html) | 通过指数门控与标量或矩阵记忆扩展 LSTM，探索可扩展的循环语言模型 | [Paper](https://arxiv.org/abs/2405.04517) |
 | ✅ | <a id="pdf-ac84rd85"></a>**DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models** | [arXiv'25](https://arxiv.org/pdf/2512.02556) | 以 DSA 降低长上下文 attention 成本，并结合可扩展强化学习提升推理与工具使用能力 | [Paper](https://arxiv.org/pdf/2512.02556) |
+| ⬜ 📝 | **MiniMax-M4: Scaling Model Intelligence Under Compute Constraints** | Tech report · 2026 | MSA2 以共享 KV、细粒度选块与提前索引适配长上下文训练和解码 | [Paper](https://github.com/MiniMax-AI/MiniMax-M4/blob/main/docs/MiniMax_M4_Technical_Report.pdf) / [Note](MiniMax-M4/minimax-m4.md) |
 | ✅ 📝 | **DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence** | [Tech report'26](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) | 组合压缩稀疏与高度压缩 attention，降低百万 token 上下文的计算和 KV 缓存开销 | [Paper](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/DeepSeek_V4.pdf) / [Note](DeepSeek-V4/deepseek-v4.md) |
 | ⬜ | <a id="pdf-eumymezx"></a>**DeepSeek-V4.1-Flash: Pushing the Limits of KV Cache Compression** | arXiv · 2026 | 标签：模型架构与推理能力 | [Paper](http://arxiv.org/abs/2609.19969) / [PDF](zotero://open-pdf/library/items/S7D47QU2) / [Zotero](zotero://select/library/items/EUMYMEZX) |
 | ⬜ | <a id="pdf-ndm56t2p"></a>**mHC: Manifold-Constrained Hyper-Connections** | arXiv · 2026 | 标签：模型架构与推理能力 | [Paper](http://arxiv.org/abs/2512.24880) / [PDF](zotero://open-pdf/library/items/G5UP6HY5) / [Zotero](zotero://select/library/items/NDM56T2P) |
