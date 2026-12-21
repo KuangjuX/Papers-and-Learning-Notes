@@ -163,6 +163,7 @@
 ### 推理与 KV Cache
 
 - [推理的计算、访存与复用成本](Foundations/02_Inference_and_KV_Cache/inference-costs.md)
+- [KV 预取中的 I/O 完成与计算重叠](Foundations/02_Inference_and_KV_Cache/kv-prefetch-overlap.md)
 
 ### 分布式训练与 MoE
 
