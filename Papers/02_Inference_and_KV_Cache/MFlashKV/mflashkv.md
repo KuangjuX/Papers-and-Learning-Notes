@@ -11,17 +11,74 @@ date: 2026
 
 # MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving
 
-MFlashKV 在无主机 DRAM 缓存层的 HBM–SSD 两级存储上服务块稀疏注意力：每层（$\ell \ge 2$）借助 2 层前瞻在层 $\ell - 2$ 的 pre-MoE 状态产生最终 Top-$k$ 块集合，将整个准备路径拆入两个并行计算窗口（§4.2，式 (1)–(2)，p.11）：
+多轮智能体在推理与工具调用间累积数百 K token 的上下文历史，稀疏注意力虽将单步计算限定在固定块预算内，但相关块跨轮次与解码步动态变化，仍须保留完整 KV 历史（§1–§2，pp.3–6）。MFlashKV 通过模型–存储协同设计，在不含主机 DRAM 缓存层的 **HBM–SSD 两级存储**上服务块稀疏注意力：以训练适配的 2 层前瞻提前暴露每层最终读集合，以 4× Softmax Pool + FP4 压缩将全历史索引留在 HBM，以 4 KiB 页对齐的 shared-KV、全局精确 LRU 缓存规划与 GPU 驱动跨节点 RDMA–NVMe 引擎将缺页读取隐藏在层间计算之内。[MFlashKV 原文，§4、§6](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf) · 关联笔记：[MiniMax-M4（MSA2）](../../05_Model_Architecture_and_Reasoning/MiniMax-M4/minimax-m4.md) · [HiSparse](../HiSparse/hisparse.md)
+
+## MFlashKV Overview
+
+### Architecture and Request Lifecycle
+
+MFlashKV 将状态划分为 **Serving GPU HBM** 与 **Disaggregated SSD Pool** 两级，不再设置 Host DRAM KV 缓存层（§4.1，pp.10–11）。存储端仅在 pinned host memory 或存储节点 GPU HBM 中暴露已注册的 NVMe 提交/完成队列（SQ/CQ）、4-byte doorbell 寄存器映射以及按队列深度定容的有界 staging slots（例如深度 256 的队列仅需 1 MiB payload staging 与 20 KiB SQ/CQ，容量不随历史长度增长），数据路径上两端均无 per-I/O CPU 介入（§4.1，p.11；§7.1，p.19）。
+
+| 数据类型 | Decode GPU HBM | 分离式 SSD 池 | 驻留与格式说明 |
+| :--- | :--- | :--- | :--- |
+| 模型权重与运行时缓冲 | 完整常驻 | 不存 | 推理计算必需 |
+| Layer 0–1 主 KV | **完整常驻**（不卸载） | 不依赖其卸载 | 前两层无更早两层的残差源，原地索引并保留在 HBM（§5.2，p.13；§6.1，p.17） |
+| Sink / Local / 未满 Tail 主 KV 块 | **Pinned 常驻**，不进 LRU | 填满 16 tokens 后异步写回（FUA） | 未满 16 tokens 的 tail 块仅留在 HBM，凑满 4 KiB 后落盘（§5.4，p.14；§7.2，p.21） |
+| Layer 2–67 历史主 KV | **仅存活跃会话的有界热点子集**（Global Exact-LRU 池） | **全集群活跃与暂停会话的完整历史** | 两侧格式与粒度一致：16-token FP8 shared-KV 恰为 4,096 B（4 KiB），SSD 上按 4 KiB 条带化分布；1 个缺失块 = 1 次 SSD 页读 = 1 个 HBM 槽位（§4.1，p.11；§5.4，pp.14–15） |
+| 压缩索引键（4:1 Softmax Pool, FP4） | **活跃会话全历史常驻**（18 B/token/layer） | **持久化存储**（跨轮/暂停恢复与前缀复用） | 活跃 decode 期间索引绝不从 SSD 按需读取，避免选块等待存储 I/O（§4.1，p.11；§5.3，p.14） |
+
+分离式 SSD 池跨越计算节点与存储节点的 NVMe SSD，本地盘与远端盘统一通过 RDMA 访问（本地盘经 RNIC loopback），从而将 KV 物理位置与消费 GPU 解耦（§4.1，p.11）。在 Prefill–Decode 分离部署下，两阶段按并发与访存特征分别使用这一两级结构（§4.1，p.11）：
+
+* **Prefill**：计算受限、活跃并发远低于 decode，单请求完整 KV 可容纳于 prefill HBM。新轮次到达时，运行时查找命中前缀并通过 I/O 引擎从 SSD 池异步加载历史主 KV 与压缩索引键入 prefill HBM；计算完成后将新生成的 KV 与索引异步写回 SSD 池，同时经 RDMA 用尾部选中块预热 decode 缓存（§6.3）。
+* **Decode**：高并发批处理且每步动态选块，decode 节点永不迁移完整历史，仅在 HBM 保留活跃会话的压缩索引与有界缓存工作集，逐层按需拉取缺失块；填满的 decode KV 块异步写回 SSD 池（§7.2）。会话因工具调用暂停时，待后台写回完成即可回收全部 HBM 状态，后续轮次可在集群任意节点恢复。
+
+![MFlashKV 系统架构与单步解码逐层 KV 读取路径](./images/figure-6.png)
+
+MFlashKV Figure 6（p.10）。单步解码中每个卸载层 $\ell$ 由 GPU 侧三大模块（lookahead indexer、cache planner、GPU-driven I/O engine）沿步骤 ❶–❽ 驱动：
+
+1. **❶–❷ 提前选块**：层 $\ell - 2$ 的 pre-MoE 状态送入层 $\ell$ 的训练适配 indexer，与前序计算并行扫描 HBM 中的 4:1 FP4 压缩索引，产出最终 Top-$k$ 块 ID，无需目标层二次索引或纠偏读；
+2. **❸ 缓存规划**：Cache planner 去重、将命中块映射到 HBM 槽位、为缺失块预留槽位，并向 I/O 引擎交付 miss batch；
+3. **❹ 异步提交**：I/O 引擎的 submit 阶段（`issue`）经 RDMA 向目标 NVMe SQ 写入读命令并敲响 doorbell 后立即返回，在 SSD 将 4 KiB 页读入 staging slots 期间不占用 GPU 轮询算力；
+4. **❺–❽ 完成与计算**：层 $\ell$ 开始前，completion 阶段（`finish`）检查 NVMe CQ（❺），将 4 KiB 页从 KV staging slots（❻）搬入已预留 HBM 槽位（❼），就绪后执行层 $\ell$ 的稀疏 attention（❽）。
+
+### Per-Layer Time Budget
+
+对于卸载层 $\ell$（$\ell \ge 2$），层 $\ell - 2$ 的 pre-MoE 状态就绪后，主路径还需执行层 $\ell - 2$ 的 MoE 块以及整个中间层 $\ell - 1$，为层 $\ell$ 提供的总时间预算为（§4.2，式 (1)，p.11）：
 
 $$
-T_\ell^{\text{sel}} \le T_{\ell-2}^{\text{MoE}}, \qquad T_\ell^{\text{fetch}} \le T_{\ell-1}^{\text{layer}},
+A_\ell = T_{\ell-2}^{\text{MoE}} + T_{\ell-1}^{\text{layer}}.
 $$
 
-其中 $T_\ell^{\text{sel}}$ 包含索引扫描与缓存规划，$T_\ell^{\text{fetch}}$ 为缺失 KV 块从提交 SSD 读取到写入 HBM 的总耗时。由于读取窗口在任意上下文长度下都只有一层计算时间，且整个 GPU batch 必须等最晚到达的缺失块就绪后才能开始 attention，缓存规划器需要同时控制两项指标：提高**平均命中率**以压低总 SSD 读流量，以及提高**最差层命中率**以保证最繁忙层的全 batch 缺失量仍能落入单层窗口。[MFlashKV 原文，§4.2、§6](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf) · 关联笔记：[MiniMax-M4（MSA2）](../../05_Model_Architecture_and_Reasoning/MiniMax-M4/minimax-m4.md) · [HiSparse](../HiSparse/hisparse.md)
+记 $T_\ell^{\text{sel}}$ 为选块与缓存规划耗时（❶–❸），$T_\ell^{\text{fetch}}$ 为缺失块从提交 SSD 读取到写入 HBM 的总耗时（❹–❼）。只要 $T_\ell^{\text{sel}} + T_\ell^{\text{fetch}} \le A_\ell$，层 $\ell$ 的 attention 即不受阻塞。论文为两阶段各分配独立窗口，给出充分调度条件（§4.2，式 (2)，p.11）：
+
+$$
+T_\ell^{\text{sel}} \le T_{\ell-2}^{\text{MoE}}, \qquad T_\ell^{\text{fetch}} \le T_{\ell-1}^{\text{layer}}.
+$$
+
+将总不等式拆分为两个独立窗口基于两方面考虑：
+
+* **硬件资源错峰对齐（§5.2，p.13；§7.2，p.20）**：在专家并行（EP）部署中，$T_{\ell-2}^{\text{MoE}}$ 包含跨卡 all-to-all 通信阶段，期间 GPU 计算单元（SM）空闲，正好容纳纯 GPU 计算的索引扫描与缓存规划 $T_\ell^{\text{sel}}$；若选块溢出，不仅会挤占后续 fetch 窗口，还会与层 $\ell - 1$ 争抢 SM（§3 Observation 2，p.9）。而 $T_\ell^{\text{fetch}}$ 通过拆分 `issue`/`finish` 将等待交给远端 SSD 与 RDMA，在中间整层 $T_{\ell-1}^{\text{layer}}$ 内几乎不消耗 GPU SM。
+* **模块目标解耦（§4.2，p.12）**：§5 负责打开 $A_\ell$、将 $T_\ell^{\text{sel}}$ 压入源 MoE 块并消除亚页读放大；§6 通过缓存规划与预热压低 $T_\ell^{\text{fetch}}$ 中的缺失块数；§7 通过 GPU 驱动跨节点 I/O 引擎压低 $T_\ell^{\text{fetch}}$ 中的单批读取耗时。
+
+该条件**充分但不必要**：只要总和不超过 $A_\ell$，一阶段的富余时间（slack）可吸收另一阶段的轻微超时（例如前 4 个 dense 层无 MoE all-to-all 空隙，§5.2，p.13）。此外，该预算**仅影响性能而非正确性**：attention 显式等待数据就绪依赖，读取超时只会引入延迟，不会丢弃已选中的块（§4.2，p.12）。
+
+### Comparison with Host-DRAM Offloading (HiSparse)
+
+MFlashKV 与 [HiSparse](../HiSparse/hisparse.md) 在顶层共享同一方向——完整历史驻留慢速大容量层、Indexer 常驻 GPU、HBM 维护有界热点 LRU 缓存，不永久丢弃历史。但存储介质从本机 Host DRAM 迁移至跨节点分离式 SSD 池后，随机读延迟放大 1–2 个数量级且转为 4 KiB 块设备语义，不能仅替换后端介质，而须在模型、缓存与传输层全栈重构：
+
+| 维度 | HiSparse（HBM + 本机 Host DRAM） | MFlashKV（HBM + 跨节点分离式 SSD 池） |
+| :--- | :--- | :--- |
+| 模型耦合 | 黑盒模型，不改模型也不压缩索引 | 联合训练 2-layer pre-MoE lookahead、4× Softmax Pool FP4 索引（缩小 14.2×）与 16-token = 4 KiB 页对齐 shared-KV（§5） |
+| 预取机制 | 以目标层同步取回为主；精确预取依赖模型恰好存在跨层共享选块（anchor 层自身无法预取） | 每层（$\ell \ge 2$）原生提前 1.5 层给出独立且最终的 Top-$k$，无二次索引与纠偏读（§5.1–§5.2） |
+| 缓存与冷启动 | Per-request per-layer 独立固定分区，无 prefill 预热 | 单卡无分区 Global Exact-LRU 池 + Prefill 尾部 Top-$k$ RDMA 预热（§6） |
+| 缺页 I/O 路径 | 单个同步融合 CUDA resolve kernel 内直接由 GPU 线程拷贝 pinned host DRAM | 拆分 Planner + `issue`（单边 RDMA 写远端 NVMe SQ/doorbell 后即退出）+ `finish`，在途零 GPU 轮询与远端 CPU 代理（§7） |
+| 集群扩展与容量 | 单机本地 DRAM 孤岛，换节点会重复缓存前缀并迫使调度绑定原节点 | 全集群共享分离式 SSD 池，任意 decode rank 均可拉取任意会话历史，解耦容量与计算（§4.1、§8.2） |
+
+在 §8.1–§8.2 的对照实验中，作者构造了比原生 HiSparse 更强的基线 `MFlashKV (DRAM)`（复用 MFlashKV 的 2 层前瞻与全局 LRU，仅将 SSD 池替换为每 decode 节点 1.4 TB pinned Host DRAM 并以 HiSparse 式 GPU copy kernel 读取）：在 1,152 并发会话时各节点 1.4 TB DRAM 即饱和（42.9K tok/s），且跨节点无池化导致前缀亲和调度引发 DP rank 负载不均；MFlashKV 借助分离式 SSD 池在同一负载下达 47.6K tok/s（读等待 0.8%），并继续扩展至 1,920 并发、53.8K tok/s（25 ms 中位 TPOT 目标下比 DRAM 基线高 25%）（§8.2，Table 3，p.23）。关于为何不保留 Host DRAM 作为中间层，§9（p.29）指出离散 GPU 命中 Host DRAM 仍受限于 PCIe 带宽，当 SSD 盘数与并发读足够多时，SSD 阵列可逼近同一 PCIe 带宽上限；一旦协同设计将 SSD 读延迟隐藏于计算窗口内，省去单位成本高约 22 倍的 Host DRAM KV 层即可显著简化架构。
 
 ## MFlashKV Cache Planner
 
-命中率按去重后的历史块统计：一个请求在单层单步中的命中率，是指将其多个投机解码（speculative decoding）query token 选出的 Top-$k$ 历史块合并去重后，已在 HBM 中的比例（§6，p.16）。
+由于式 (2) 的读取窗口 $T_\ell^{\text{fetch}} \le T_{\ell-1}^{\text{layer}}$ 在任意上下文长度下都只有一层计算时间，且整个 GPU batch 必须等最晚到达的缺失块就绪后才能开始 attention，缓存规划器需要同时提高**平均命中率**（压低总 SSD 读流量）与**最差层命中率**（保证最繁忙层的全 batch 缺失量仍能落入单层窗口）。命中率按去重后的历史块统计：一个请求在单层单步中的命中率，是指将其多个投机解码（speculative decoding）query token 选出的 Top-$k$ 历史块合并去重后，已在 HBM 中的比例（§6，p.16）。
 
 ### Global Exact-LRU Pool
 
