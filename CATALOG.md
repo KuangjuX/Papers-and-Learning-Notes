@@ -21,6 +21,7 @@
 
 - [Training-Free Long-Context Scaling of Large Language Models](Papers/02_Inference_and_KV_Cache/Dual-Chunk-Attention/training-free-long-context-scaling-of-large-language-models.md)
 - [HiSparse: Scaling Sparse-Attention Decoding with Hierarchical KV Cache Management](Papers/02_Inference_and_KV_Cache/HiSparse/hisparse.md)
+- [MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving](Papers/02_Inference_and_KV_Cache/MFlashKV/mflashkv.md)
 - [A Survey of LLM Inference Systems](Papers/02_Inference_and_KV_Cache/Surveys/a-survey-of-llm-inference-systems.md)
 - [Microsecond-scale Preemption for Concurrent GPU-accelerated DNN Inferences](Papers/02_Inference_and_KV_Cache/GPU-Preemption/microsecond-scale-preemption-for-concurrent-gpu-accelerated-dnn-inferences.md)
 
