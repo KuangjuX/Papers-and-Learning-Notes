@@ -4,13 +4,14 @@
 
 推理服务、缓存管理、投机解码与 SGLang 源码实践。
 
-共 48 个清单条目；已读 7，待读 41。
+共 49 个清单条目；已读 8，待读 41。
 
 ## 本地笔记
 
 - [ReplaySSM: Cache SSM Inputs, Not State](ReplaySSM/replayssm.md)
 - [Training-Free Long-Context Scaling of Large Language Models](Dual-Chunk-Attention/training-free-long-context-scaling-of-large-language-models.md)
 - [HiSparse: Scaling Sparse-Attention Decoding with Hierarchical KV Cache Management](HiSparse/hisparse.md)
+- [MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving](MFlashKV/mflashkv.md)
 - [A Survey of LLM Inference Systems](Surveys/a-survey-of-llm-inference-systems.md)
 - [Microsecond-scale Preemption for Concurrent GPU-accelerated DNN Inferences](GPU-Preemption/microsecond-scale-preemption-for-concurrent-gpu-accelerated-dnn-inferences.md)
 
@@ -49,6 +50,7 @@
 | ✅ | **Training-Free Long-Context Scaling of Large Language Models** | [ICML'24](https://arxiv.org/pdf/2402.17463) | 用 Dual Chunk Attention 调整位置关系，无继续训练地扩展模型可处理的上下文长度 | [Paper](https://arxiv.org/pdf/2402.17463) / [Note](Dual-Chunk-Attention/training-free-long-context-scaling-of-large-language-models.md) |
 | ✅ | <a id="pdf-cuxi564s"></a>**Efficient Streaming Language Models with Attention Sinks** | [ICLR'24](https://arxiv.org/pdf/2309.17453) | 保留 attention sink 与滑动窗口，实现有界 KV 缓存的流式生成并明确历史信息保留边界 | [Paper](https://arxiv.org/pdf/2309.17453) / [讨论笔记](../../Foundations/01_Attention/Attention-Sinks/attention-sink-and-dsink.md) |
 | ✅ 📝 | <a id="pdf-bbqs6dzt"></a>**HiSparse: Scaling Sparse-Attention Decoding with Hierarchical KV Cache Management** | [arXiv'26](https://arxiv.org/abs/2608.07009v1) | 将完整 KV 放在主存、热点放在有界 GPU 缓存，并用跨层预取隐藏稀疏解码缺页开销 | [Paper](https://arxiv.org/abs/2608.07009v1) / [Note](HiSparse/hisparse.md) |
+| ⬜ 📝 | **MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving** | Tech report · 2026 | 通过 2 层前瞻选块、压缩索引、全局精确 LRU 缓存规划与 GPU 驱动跨节点 I/O，在分离式 SSD 池上以近 HBM 延迟服务稀疏注意力 | [Paper](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf) / [Note](MFlashKV/mflashkv.md) |
 | ⬜ | **Unifying Sparse Attention with Hierarchical Memory for Scalable Long-Context LLM Serving (SPIN)** | [arXiv'26](https://arxiv.org/abs/2604.26837) | 统一不同稀疏粒度与分层 KV 存储，通过局部性感知缓存和元数据设计降低 GPU–CPU 传输开销 | [Paper](https://arxiv.org/abs/2604.26837) |
 | ⬜ | <a id="pdf-p7ztutbr"></a>**ShadowKV: KV Cache in Shadows for High-Throughput Long-Context LLM Inference** | arXiv · 2025 | 标签：推理服务与 KV Cache | [Paper](http://arxiv.org/abs/2410.21465) / [PDF](zotero://open-pdf/library/items/I9NKKG32) / [Zotero](zotero://select/library/items/P7ZTUTBR) |
 
