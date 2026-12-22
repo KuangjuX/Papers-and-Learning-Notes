@@ -62,6 +62,8 @@ $$
 
 该条件**充分但不必要**：只要总和不超过 $A_\ell$，一阶段的富余时间（slack）可吸收另一阶段的轻微超时（例如前 4 个 dense 层无 MoE all-to-all 空隙，§5.2，p.13）。此外，该预算**仅影响性能而非正确性**：attention 显式等待数据就绪依赖，读取超时只会引入延迟，不会丢弃已选中的块（§4.2，p.12）。
 
+[KV 预取中的 I/O 完成与计算重叠](../../../Foundations/02_Inference_and_KV_Cache/kv-prefetch-overlap.md)用两种完成调度说明如何从预取窗口推导 Attention 的实际等待时间。
+
 ### Comparison with Host-DRAM Offloading (HiSparse)
 
 MFlashKV 与 [HiSparse](../HiSparse/hisparse.md) 在顶层共享同一方向——完整历史驻留慢速大容量层、Indexer 常驻 GPU、HBM 维护有界热点 LRU 缓存，不永久丢弃历史。但存储介质从本机 Host DRAM 迁移至跨节点分离式 SSD 池后，随机读延迟放大 1–2 个数量级且转为 4 KiB 块设备语义，不能仅替换后端介质，而须在模型、缓存与传输层全栈重构：

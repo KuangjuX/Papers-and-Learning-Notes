@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 404" role="img" aria-labelledby="title desc">
+  <title id="title">同一批 KV 页的两种完成调度</title>
+  <desc id="desc">假设提交在零时刻结束，SSD 在 600 微秒写完暂存页，计算在 1000 微秒结束。完成处理若从 1000 微秒开始，Attention 等待 200 微秒。若提前到 700 微秒开始，900 微秒即可就绪。</desc>
+  <style>
+    text { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 17px; fill: #203048 }
+    .label { font-weight: 600 }
+    .tick { fill: #475569; font-size: 16px; text-anchor: middle }
+    .center { text-anchor: middle }
+    .white { fill: white; text-anchor: middle }
+    .wait { fill: #a42c3c; font-weight: 600 }
+    .ready { fill: #006b60; font-weight: 600 }
+  </style>
+  <rect width="960" height="404" fill="#fff" rx="12"/>
+  <text x="24" y="32" class="label">时间 (µs)</text>
+  <g class="tick">
+    <text x="174" y="32">0</text>
+    <text x="534" y="32">600</text>
+    <text x="594" y="32">700</text>
+    <text x="714" y="32">900</text>
+    <text x="774" y="32">1000</text>
+    <text x="894" y="32">1200</text>
+  </g>
+  <path d="M174 46H922 M174 46V350 M534 46V350 M594 46V350 M714 46V350 M894 46V350" stroke="#cbd5e1" stroke-dasharray="4 4" fill="none"/>
+  <path d="M774 46V350" stroke="#405574" stroke-width="2" stroke-dasharray="5 4"/>
+  <text x="24" y="85" class="label">SSD</text>
+  <rect x="174" y="59" width="360" height="39" rx="4" fill="#e1e9f2"/>
+  <text x="354" y="85" class="center">读取 KV 到暂存区</text>
+  <text x="544" y="85">最后一页完成</text>
+  <text x="24" y="144" class="label">主计算流</text>
+  <rect x="174" y="118" width="600" height="39" rx="4" fill="#bddad5"/>
+  <text x="474" y="144" class="center">前序计算</text>
+  <text x="785" y="144">需要 KV</text>
+  <path d="M24 179H932" stroke="#dce3ec"/>
+  <text x="24" y="223" class="label">计算后执行</text>
+  <text x="174" y="223">完成处理从 1000 µs 开始</text>
+  <rect x="774" y="196" width="30" height="40" fill="#efad42"/>
+  <rect x="804" y="196" width="90" height="40" fill="#3560a0"/>
+  <text x="849" y="222" class="white">搬页</text>
+  <text x="894" y="262" text-anchor="end" class="wait">Attention 等 200 µs</text>
+  <text x="24" y="312" class="label">计算中执行</text>
+  <text x="174" y="312">完成处理从 700 µs 开始</text>
+  <rect x="594" y="285" width="30" height="40" fill="#efad42"/>
+  <rect x="624" y="285" width="90" height="40" fill="#3560a0"/>
+  <text x="669" y="311" class="white">搬页</text>
+  <text x="786" y="312" class="ready">无需等待</text>
+  <path d="M714 330v9h60v-9" fill="none" stroke="#007b68" stroke-width="2"/>
+  <text x="744" y="362" text-anchor="middle" class="ready">提前 100 µs 就绪</text>
+  <rect x="24" y="373" width="16" height="16" fill="#efad42"/>
+  <text x="48" y="387">检查完成队列 50 µs</text>
+  <rect x="266" y="373" width="16" height="16" fill="#3560a0"/>
+  <text x="290" y="387">搬入目标槽位 150 µs</text>
+</svg>
