@@ -11,7 +11,7 @@ date: 2026
 
 # MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving
 
-多轮智能体在推理与工具调用间累积数百 K token 的上下文历史，稀疏注意力虽将单步计算限定在固定块预算内，但相关块跨轮次与解码步动态变化，仍须保留完整 KV 历史（§1–§2，pp.3–6）。MFlashKV 通过模型–存储协同设计，在不含主机 DRAM 缓存层的 **HBM–SSD 两级存储**上服务块稀疏注意力：以训练适配的 2 层前瞻提前暴露每层最终读集合，以 4× Softmax Pool + FP4 压缩将全历史索引留在 HBM，以 4 KiB 页对齐的 shared-KV、全局精确 LRU 缓存规划与 GPU 驱动跨节点 RDMA–NVMe 引擎将缺页读取隐藏在层间计算之内。[MFlashKV 原文，§4、§6](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf) · 关联笔记：[MiniMax-M4（MSA2）](../../05_Model_Architecture_and_Reasoning/MiniMax-M4/minimax-m4.md) · [HiSparse](../HiSparse/hisparse.md)
+多轮智能体在推理与工具调用间累积数百 K token 的上下文历史，稀疏注意力虽将单步计算限定在固定块预算内，但相关块跨轮次与解码步动态变化，仍须保留完整 KV 历史（§1–§2，pp.3–6）。MFlashKV 通过模型–存储协同设计，在不含主机 DRAM 缓存层的 **HBM–SSD 两级存储**上服务块稀疏注意力：以训练适配的 2 层前瞻提前暴露每层最终读集合，以 4× Softmax Pool + FP4 压缩将全历史索引留在 HBM，以 4 KiB 页对齐的 shared-KV、全局精确 LRU 缓存规划与 GPU 驱动跨节点 RDMA–NVMe 引擎将缺页读取隐藏在层间计算之内。[MFlashKV 原文，§4–§8](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf) · 关联笔记：[MiniMax-M4（MSA2）](../../05_Model_Architecture_and_Reasoning/MiniMax-M4/minimax-m4.md) · [HiSparse](../HiSparse/hisparse.md)
 
 ## MFlashKV Overview
 
@@ -38,7 +38,7 @@ MFlashKV Figure 6（p.10）。单步解码中每个卸载层 $\ell$ 由 GPU 侧�
 
 1. **❶–❷ 提前选块**：层 $\ell - 2$ 的 pre-MoE 状态送入层 $\ell$ 的训练适配 indexer，与前序计算并行扫描 HBM 中的 4:1 FP4 压缩索引，产出最终 Top-$k$ 块 ID，无需目标层二次索引或纠偏读；
 2. **❸ 缓存规划**：Cache planner 去重、将命中块映射到 HBM 槽位、为缺失块预留槽位，并向 I/O 引擎交付 miss batch；
-3. **❹ 异步提交**：I/O 引擎的 submit 阶段（`issue`）经 RDMA 向目标 NVMe SQ 写入读命令并敲响 doorbell 后立即返回，在 SSD 将 4 KiB 页读入 staging slots 期间不占用 GPU 轮询算力；
+3. **❹ 异步提交**：I/O 引擎的 submit 阶段（`issue`）经 RDMA 向目标 NVMe SQ 写入读命令并敲响 doorbell 后立即返回，SSD 自主将 4 KiB 页读入 staging slots；
 4. **❺–❽ 完成与计算**：层 $\ell$ 开始前，completion 阶段（`finish`）检查 NVMe CQ（❺），将 4 KiB 页从 KV staging slots（❻）搬入已预留 HBM 槽位（❼），就绪后执行层 $\ell$ 的稀疏 attention（❽）。
 
 ### Per-Layer Time Budget
@@ -57,10 +57,14 @@ $$
 
 将总不等式拆分为两个独立窗口基于两方面考虑：
 
-* **硬件资源错峰对齐（§5.2，p.13；§7.2，p.20）**：在专家并行（EP）部署中，$T_{\ell-2}^{\text{MoE}}$ 包含跨卡 all-to-all 通信阶段，期间 GPU 计算单元（SM）空闲，正好容纳纯 GPU 计算的索引扫描与缓存规划 $T_\ell^{\text{sel}}$；若选块溢出，不仅会挤占后续 fetch 窗口，还会与层 $\ell - 1$ 争抢 SM（§3 Observation 2，p.9）。而 $T_\ell^{\text{fetch}}$ 通过拆分 `issue`/`finish` 将等待交给远端 SSD 与 RDMA，在中间整层 $T_{\ell-1}^{\text{layer}}$ 内几乎不消耗 GPU SM。
+* **硬件资源错峰对齐（§5.2，p.13；§7.2，p.20）**：专家并行时，层 $\ell - 2$ 的 MoE 包含 all-to-all 通信，索引扫描与缓存规划可以利用这段时间的空闲 SM。若选块超出窗口，就会挤占后续读取时间，并与层 $\ell - 1$ 的计算争抢 SM。将读取拆成 `issue` 和 `finish`，则能让 GPU 在两者之间执行层 $\ell - 1$ 的计算。
 * **模块目标解耦（§4.2，p.12）**：§5 负责打开 $A_\ell$、将 $T_\ell^{\text{sel}}$ 压入源 MoE 块并消除亚页读放大；§6 通过缓存规划与预热压低 $T_\ell^{\text{fetch}}$ 中的缺失块数；§7 通过 GPU 驱动跨节点 I/O 引擎压低 $T_\ell^{\text{fetch}}$ 中的单批读取耗时。
 
-该条件**充分但不必要**：只要总和不超过 $A_\ell$，一阶段的富余时间（slack）可吸收另一阶段的轻微超时（例如前 4 个 dense 层无 MoE all-to-all 空隙，§5.2，p.13）。此外，该预算**仅影响性能而非正确性**：attention 显式等待数据就绪依赖，读取超时只会引入延迟，不会丢弃已选中的块（§4.2，p.12）。
+该条件**充分但不必要**：只要总和不超过 $A_\ell$，一阶段的富余时间（slack）可吸收另一阶段的轻微超时（例如前 4 个 dense 层无 MoE all-to-all 空隙，§5.2，p.13）。此外，该预算**仅影响性能而非正确性**：attention 显式等待数据就绪依赖，读取超出预取窗口只会引入延迟，不会丢弃已选中的块（§4.2，p.12）。
+
+![第 ℓ 层的选块、预取与前两层计算的时间关系](./images/figure-8.png)
+
+MFlashKV Figure 8（§5.2，p.13）。第 $\ell$ 层的选块与第 $\ell-2$ 层的 MoE 重叠。沿 KV fetch 行看，`finish` 的左边缘落在第 $\ell-1$ 层 MoE 的末段，随后与斜线标出的最后一次 all-to-all 重叠。**相对 `issue` 推迟启动，仍可以早于上一层计算结束**。图中从 `finish` 指向第 $\ell$ 层 attention 的箭头表示消费依赖，但没有画出 [`finish` 的调度依赖](#gpu-driven-kv-prefetch)。正文也没有指定它要等哪个 MoE 算子完成。
 
 [KV 预取中的 I/O 完成与计算重叠](../../../Foundations/02_Inference_and_KV_Cache/kv-prefetch-overlap.md)用两种完成调度说明如何从预取窗口推导 Attention 的实际等待时间。
 
@@ -73,7 +77,7 @@ MFlashKV 与 [HiSparse](../HiSparse/hisparse.md) 在顶层共享同一方向—�
 | 模型耦合 | 黑盒模型，不改模型也不压缩索引 | 联合训练 2-layer pre-MoE lookahead、4× Softmax Pool FP4 索引（缩小 14.2×）与 16-token = 4 KiB 页对齐 shared-KV（§5） |
 | 预取机制 | 以目标层同步取回为主；精确预取依赖模型恰好存在跨层共享选块（anchor 层自身无法预取） | 每层（$\ell \ge 2$）原生提前 1.5 层给出独立且最终的 Top-$k$，无二次索引与纠偏读（§5.1–§5.2） |
 | 缓存与冷启动 | Per-request per-layer 独立固定分区，无 prefill 预热 | 单卡无分区 Global Exact-LRU 池 + Prefill 尾部 Top-$k$ RDMA 预热（§6） |
-| 缺页 I/O 路径 | 单个同步融合 CUDA resolve kernel 内直接由 GPU 线程拷贝 pinned host DRAM | 拆分 Planner + `issue`（单边 RDMA 写远端 NVMe SQ/doorbell 后即退出）+ `finish`，在途零 GPU 轮询与远端 CPU 代理（§7） |
+| 缺页 I/O 路径 | 单个同步融合 CUDA resolve kernel 内直接由 GPU 线程拷贝 pinned host DRAM | 拆分 Planner + `issue`（单边 RDMA 写远端 NVMe SQ/doorbell 后即退出）+ `finish`，两个 kernel 之间无需 GPU 常驻轮询，远端无需 CPU 代理（§7） |
 | 集群扩展与容量 | 单机本地 DRAM 孤岛，换节点会重复缓存前缀并迫使调度绑定原节点 | 全集群共享分离式 SSD 池，任意 decode rank 均可拉取任意会话历史，解耦容量与计算（§4.1、§8.2） |
 
 在 §8.1–§8.2 的对照实验中，作者构造了比原生 HiSparse 更强的基线 `MFlashKV (DRAM)`（复用 MFlashKV 的 2 层前瞻与全局 LRU，仅将 SSD 池替换为每 decode 节点 1.4 TB pinned Host DRAM 并以 HiSparse 式 GPU copy kernel 读取）：在 1,152 并发会话时各节点 1.4 TB DRAM 即饱和（42.9K tok/s），且跨节点无池化导致前缀亲和调度引发 DP rank 负载不均；MFlashKV 借助分离式 SSD 池在同一负载下达 47.6K tok/s（读等待 0.8%），并继续扩展至 1,920 并发、53.8K tok/s（25 ms 中位 TPOT 目标下比 DRAM 基线高 25%）（§8.2，Table 3，p.23）。关于为何不保留 Host DRAM 作为中间层，§9（p.29）指出离散 GPU 命中 Host DRAM 仍受限于 PCIe 带宽，当 SSD 盘数与并发读足够多时，SSD 阵列可逼近同一 PCIe 带宽上限；一旦协同设计将 SSD 读延迟隐藏于计算窗口内，省去单位成本高约 22 倍的 Host DRAM KV 层即可显著简化架构。
@@ -143,3 +147,28 @@ MFlashKV Figure 11（p.18）。$Q = 32\text{K}$、单请求独立分区回放，
 * **fetch 窗口外传输与间隙挂载**：请求加入 decode batch 前，prefill 通过 GPU-to-GPU RDMA 将预热块从自身 HBM 直接写入 decode GPU 全局池从 **cold 端借出**的槽位；在两次 decode step 间隙，decode 将这些块安装到 **hot 端**、与池中其他请求已有缓存去重，并把未用或过期的槽位归还 cold 端。
 
 完整 512-token 尾部预热将单请求整轮平均命中率从 **81.6% 提升至 90.5%**，并使 **decode 期 SSD 读取量下降 25%**，代价是每个请求在首步 decode 之前、所有 fetch 窗口之外增加一次 512 MiB 的 GPU-to-GPU RDMA 传输（§6.3，p.18）。
+
+## GPU-Driven KV Prefetch
+
+执行图决定 `finish` 何时可以开始检查。每条相关队列的 KV 都要在目标 HBM 槽位可见，attention 才能开始。运行时把 `issue`、模型计算和 `finish` 一起捕获进图，跨 decode step 重放。每步变化的缺页列表由规划器写入设备内存，CPU 无需逐层取回列表或等 SSD 通知后再提交 `finish`（§7.2，pp.20–21）。
+
+[`finish_batches`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch_kernels.cu#L142-L159) 在调用方指定的流上启动完成内核。[CUDA 接口](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/API_IOLINK.md#L65-L72)支持同流顺序或跨流事件、图依赖。若同流捕获 `issue → 整层计算 → finish`，只有 SSD 读盘能与这段计算重叠，取回 KV 页的开销会留在计算之后。若让 I/O 流等到 MoE 中途的某个计算节点完成就执行 `finish`，搬运也有机会与剩余计算重叠。这是依据接口推演的调度方式，[公开仓库未包含完整的推理引擎接入](https://github.com/MiniMax-AI/MFlashKV/issues/13#issuecomment-7579149478)。
+
+![跨节点读请求从提交到 KV 在 HBM 可见的时序](./images/figure-12.png)
+
+MFlashKV Figure 12（§7.2，p.20）。**No resident polling** 指 `issue` 返回到 `finish` 开始之间无需 GPU 持续查询这批请求。SSD 把页写入远端暂存区并发布完成项（CQE）后，数据仍需传回本地。若读已完成，`finish` 可用一条 RDMA 请求链取回 CQE 和 KV 页。公开 CUDA RoCE 实现（`839b452`）中有两处轮询，检查的对象不同。
+
+1. [`await_nic`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/rdma.cuh#L162-L195) 轮询本地网卡完成队列，确认本轮 RDMA 操作完成。拿到远端 NVMe CQ 快照时，快照中可能还缺部分 SSD 完成项。
+2. [`finish_roce`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch.cuh#L112-L162) 检查快照，若本轮请求的完成项未收齐就重新发起 RDMA 读取，直到收齐、出错或超时。
+
+### KV Prefetch Performance
+
+![跨节点 KV 预取的批处理、调用耗时与推迟完成带来的计算收益](./images/figure-16.png)
+
+MFlashKV Figure 16（§8.5，pp.27–28）。(a)、(b) 使用单 GPU 从另一节点读取预读过的小工作集，每块 4 KiB，侧重传输和队列控制开销。(c) 测量并发模型计算受到的影响。
+
+* **(a) 批量提交与多盘并行**。单盘合批共用一次 SQ 尾门铃更新，读 1 块需 65.6 μs，读 64 块共 137.02 μs，摊到每块 2.14 μs。固定每盘 64 块，扩到 8 盘并行读取 512 块只需 176.13 μs。图中的 2.7× 以单块延迟为基准。
+* **(b) 完成调用耗时**。8 盘共读 150 块，三根柱子共用无间隔整批耗时中位数 110.11 μs 作分母。`issue` 耗时 16.22 μs（15%）。立即调用 `finish` 和人为间隔 500 μs 后调用 `finish` 的中位耗时分别为 91.52 μs（83%）和 43.01 μs（39%）。计时从调用开始，排除了间隔。两者之差不能直接当作轮询时间或端到端收益。
+* **(c) 并发计算干扰**。为第 32 层预取相同的 KV 时，将 `finish` 从紧跟 `issue` 推迟到前向中的常规位置，第 31 层前向耗时中位数降低 16.0–75.2 μs（2.8%–5.6%）。折线是将单层节省量乘以 66 个卸载层得到的**估计值**（每步 1.1–5.0 ms），柱形是它占 SSD 方案实测每步耗时的比例（2.7%–4.4%）。
+
+实验说明立即启动 `finish` 会拖慢并发计算，但没有单独比较 MoE 尾部启动和整层结束后启动。若 `finish` 已在后台流执行，从主流计算结束计到 KV 就绪只测到剩余等待。比较调度时还要计入并发 I/O 让上一层计算多花的时间。
