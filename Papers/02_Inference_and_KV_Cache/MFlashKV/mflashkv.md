@@ -64,9 +64,7 @@ $$
 
 ![第 ℓ 层的选块、预取与前两层计算的时间关系](./images/figure-8.png)
 
-MFlashKV Figure 8（§5.2，p.13）。第 $\ell$ 层的选块与第 $\ell-2$ 层的 MoE 重叠。沿 KV fetch 行看，`finish` 的左边缘落在第 $\ell-1$ 层 MoE 的末段，随后与斜线标出的最后一次 all-to-all 重叠。**相对 `issue` 推迟启动，仍可以早于上一层计算结束**。图中从 `finish` 指向第 $\ell$ 层 attention 的箭头表示消费依赖，但没有画出 [`finish` 的调度依赖](#gpu-driven-kv-prefetch)。正文也没有指定它要等哪个 MoE 算子完成。
-
-[KV 预取中的 I/O 完成与计算重叠](../../../Foundations/02_Inference_and_KV_Cache/kv-prefetch-overlap.md)用两种完成调度说明如何从预取窗口推导 Attention 的实际等待时间。
+MFlashKV Figure 8（§5.2，p.13）。沿 KV fetch 行看，图中将 `finish` 画在第 $\ell-1$ 层 MoE 尾部，与斜线标出的最后一次 all-to-all 重叠。它相对 `issue` 推迟了，却仍早于这一层计算结束。图中画出了 `finish` 指向第 $\ell$ 层 attention 的箭头，说明谁必须等它。图中没有画出另一端的依赖，即[哪个计算节点完成后才允许它启动](#gpu-driven-kv-prefetch)。
 
 ### Comparison with Host-DRAM Offloading (HiSparse)
 
@@ -150,16 +148,37 @@ MFlashKV Figure 11（p.18）。$Q = 32\text{K}$、单请求独立分区回放，
 
 ## GPU-Driven KV Prefetch
 
-执行图决定 `finish` 何时可以开始检查。每条相关队列的 KV 都要在目标 HBM 槽位可见，attention 才能开始。运行时把 `issue`、模型计算和 `finish` 一起捕获进图，跨 decode step 重放。每步变化的缺页列表由规划器写入设备内存，CPU 无需逐层取回列表或等 SSD 通知后再提交 `finish`（§7.2，pp.20–21）。
+**没有常驻轮询，GPU 怎么知道何时启动 `finish`？** 执行图可以按模型计算进度启动检查，SSD 无需先发通知。第 $\ell$ 层的选块与缓存规划在第 $\ell-2$ 层的 MoE 期间展开，规划器提前把缺页及目标槽位写入设备内存。即使每步缺页数变化，运行时也能重放同一张图。只要请求已经提交、目标槽位可安全写入，取回这些块就不依赖第 $\ell-1$ 层专家 GEMM 的结果。真正需要同时等计算结果和 KV 的是第 $\ell$ 层 attention（§5.2、§7.2）。
 
-[`finish_batches`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch_kernels.cu#L142-L159) 在调用方指定的流上启动完成内核。[CUDA 接口](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/API_IOLINK.md#L65-L72)支持同流顺序或跨流事件、图依赖。若同流捕获 `issue → 整层计算 → finish`，只有 SSD 读盘能与这段计算重叠，取回 KV 页的开销会留在计算之后。若让 I/O 流等到 MoE 中途的某个计算节点完成就执行 `finish`，搬运也有机会与剩余计算重叠。这是依据接口推演的调度方式，[公开仓库未包含完整的推理引擎接入](https://github.com/MiniMax-AI/MFlashKV/issues/13#issuecomment-7579149478)。
+[官方读示例](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/examples/cuda/read.cc#L15-L18)在同一条流上连续调用 `submit_batches` 和 `finish_batches`。[外层代码](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/examples/cuda/common.hpp#L108-L115)把两者捕获进同一张 CUDA Graph，一次提交整张图。图中没有模型计算隔开它们，所以 `issue` 一退出，`finish` 就可以执行。可见 CUDA Graph 本身不会自动推迟 `finish`。
+
+[`finish_batches`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch_kernels.cu#L142-L159) 在调用方指定的流上启动完成内核。若要复现 Figure 8 中的重叠关系，可以用[跨流事件](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/API_IOLINK.md#L65-L72)给 `finish` 增加一个前驱 $X$。下面是图捕获时的伪代码（AI 推演，省略选块、规划和错误处理）。
+
+```cpp
+// 从 compute 开始捕获，假设本层缺页列表已就绪
+cudaEventRecord(fork_io, compute);
+cudaStreamWaitEvent(io, fork_io, 0);    // I/O 流加入同一张图
+submit_batches(..., io);                // 提交第 ℓ 层的读请求
+run_to_X(compute);                      // 第 ℓ−1 层计算到 X
+cudaEventRecord(progress, compute);
+cudaStreamWaitEvent(io, progress, 0);   // issue 和 X 都完成后，才可执行 finish
+finish_batches(..., io);
+cudaEventRecord(kv_ready, io);
+run_remaining_moe(compute);             // 与 finish 之间没有依赖，可并行
+cudaStreamWaitEvent(compute, kv_ready, 0);
+attention_next_layer(compute);
+```
+
+$X$ 只标记计算进度。把它移到 MoE 入口，`finish` 有整个 MoE 可以利用，但若 SSD 仍忙，GPU 会更早开始轮询。移到 MoE 尾部，可以让 SSD 多独立工作一段时间，同时给搬运留出最后一段通信窗口。若同流排成 `issue → 整层计算 → finish`，即使 SSD 早已读完，取回 KV 的工作也得等到整层结束才开始。[作者公开了传输核心](https://github.com/MiniMax-AI/MFlashKV/issues/13#issuecomment-7579149478)，未给出内部推理图中 $X$ 的具体位置。
 
 ![跨节点读请求从提交到 KV 在 HBM 可见的时序](./images/figure-12.png)
 
-MFlashKV Figure 12（§7.2，p.20）。**No resident polling** 指 `issue` 返回到 `finish` 开始之间无需 GPU 持续查询这批请求。SSD 把页写入远端暂存区并发布完成项（CQE）后，数据仍需传回本地。若读已完成，`finish` 可用一条 RDMA 请求链取回 CQE 和 KV 页。公开 CUDA RoCE 实现（`839b452`）中有两处轮询，检查的对象不同。
+MFlashKV Figure 12（§7.2，p.20）。**No resident polling** 指 `issue` 返回到 `finish` 开始之间无需 GPU 持续查询这批请求。SSD 把页写入远端暂存区并发布完成项（CQE）后，数据仍需传回本地。若读已完成，`finish` 可用一条 RDMA 请求链取回 CQE 和 KV 页。公开 CUDA RoCE 实现（`839b452`）在 [`finish` 内部](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch_kernels.cu#L92-L101)检查两种完成状态。
 
 1. [`await_nic`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/rdma.cuh#L162-L195) 轮询本地网卡完成队列，确认本轮 RDMA 操作完成。拿到远端 NVMe CQ 快照时，快照中可能还缺部分 SSD 完成项。
 2. [`finish_roce`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch.cuh#L112-L162) 检查快照，若本轮请求的完成项未收齐就重新发起 RDMA 读取，直到收齐、出错或超时。
+
+因此，同一张图可以处理快慢两种读请求。回放到 $X$ 时，若 SSD 已完成，`finish` 仍要等网卡把页取回。若 SSD 还没完成，`finish` 还要重查 NVMe CQ。**图依赖决定何时开始检查，完成项决定检查能否通过。**
 
 ### KV Prefetch Performance
 
@@ -171,4 +190,22 @@ MFlashKV Figure 16（§8.5，pp.27–28）。(a)、(b) 使用单 GPU 从另一�
 * **(b) 完成调用耗时**。8 盘共读 150 块，三根柱子共用无间隔整批耗时中位数 110.11 μs 作分母。`issue` 耗时 16.22 μs（15%）。立即调用 `finish` 和人为间隔 500 μs 后调用 `finish` 的中位耗时分别为 91.52 μs（83%）和 43.01 μs（39%）。计时从调用开始，排除了间隔。两者之差不能直接当作轮询时间或端到端收益。
 * **(c) 并发计算干扰**。为第 32 层预取相同的 KV 时，将 `finish` 从紧跟 `issue` 推迟到前向中的常规位置，第 31 层前向耗时中位数降低 16.0–75.2 μs（2.8%–5.6%）。折线是将单层节省量乘以 66 个卸载层得到的**估计值**（每步 1.1–5.0 ms），柱形是它占 SSD 方案实测每步耗时的比例（2.7%–4.4%）。
 
-实验说明立即启动 `finish` 会拖慢并发计算，但没有单独比较 MoE 尾部启动和整层结束后启动。若 `finish` 已在后台流执行，从主流计算结束计到 KV 就绪只测到剩余等待。比较调度时还要计入并发 I/O 让上一层计算多花的时间。
+这解释了 Figure 8 中 `finish` 为什么画在 MoE 尾部（AI 解读）。由 (c) 看，紧跟 `issue` 启动会拖慢同时运行的上一层。由 (b) 看，即使给 SSD 留出很长的独立工作时间，检查和搬运仍有开销，等到 MoE 全部结束才做就会推迟下一层。把 `finish` 放在尾部有机会兼顾两者。**500 μs 只是 (b) 的人为间隔，(c) 没有给出常规启动点，更没有证明 MoE 尾部最优。**
+
+### Finish Scheduling and Attention Latency
+
+以 `issue` 返回为零点，此时上一层还剩 $C_0$ 的独立计算时间。若 `finish` 在时刻 $s$ 开始，设并发竞争使计算多花 $I(s)$，从启动到 KV 可用耗时 $F(s)$。忽略其他依赖，[下一层 attention 的最早开始时刻](../../../Foundations/02_Inference_and_KV_Cache/kv-prefetch-overlap.md)取两条路径中较晚的一条（AI 推导）：
+
+$$
+A(s)=\max\bigl(C_0+I(s),\ s+F(s)\bigr).
+$$
+
+用一组假设值比较三种调度。设 $C_0=500$ μs，SSD 在 350 μs 写完最后一页，简化为等页到齐后统一检查并搬回，用时 80 μs。三种调度下计算分别多花 60、10、0 μs。表中均为示意值。
+
+| 启动位置 | 计算结束（μs） | KV 就绪（μs） | 计算结束后等 KV（μs） | attention 开始（μs） |
+| --- | ---: | ---: | ---: | ---: |
+| 紧跟 `issue` | 560 | 430 | 0 | 560 |
+| MoE 尾部，400 μs 启动 | 510 | 480 | 0 | 510 |
+| 整层结束，500 μs 启动 | 500 | 580 | 80 | 580 |
+
+在这个例子里，立即启动让 KV 比 MoE 尾部启动早 50 μs 就绪，attention 却晚了 50 μs。两种调度都让 KV 赶上了计算，继续抢时间搬页只会增加余量。若把 `finish` 推迟到整层结束，又会把 80 μs 的搬运与检查全部留给下一层等。**选择启动点的目标是让两条路径尽早汇合。**
