@@ -1,12 +1,12 @@
 ---
 tags: [papers/LLM]
-aliases: ["MiniMax-M4", "MSA2"]
+aliases: ["MiniMax-M4"]
 date: 2026
 ---
 
 # MiniMax-M4: Scaling Model Intelligence Under Compute Constraints
 
-稀疏注意力把每个 query 的历史访问限制在 2,048 个 token，却仍可能把时间花在搬运 KV、给矩阵乘补零、扫描历史找块和等待冷页上。M4 的 MiniMax Sparse Attention 2（MSA2）让同一位置的 128 个 query heads 共用一份历史和一张块表，把矩阵乘的行填满；于是历史可以按 16 个连续 token 细选，主核仍能成片计算。索引比消费提前两层，入选的历史页可以在中间层计算时取回。[MiniMax-M4 技术报告，§2.1、§3](https://github.com/MiniMax-AI/MiniMax-M4/blob/main/docs/MiniMax_M4_Technical_Report.pdf)
+稀疏注意力把每个 query 的历史访问限制在 2,048 个 token，却仍可能把时间花在搬运 KV、给矩阵乘补零、扫描历史找块和等待冷页上。M4 的 [MiniMax Sparse Attention 2（MSA2）](../../01_Attention/MiniMax-MSA2/minimax-sparse-attention2.md)让同一位置的 128 个 query heads 共用一份历史和一张块表，把矩阵乘的行填满；于是历史可以按 16 个连续 token 细选，主核仍能成片计算。索引比消费提前两层，入选的历史页可以在中间层计算时取回。[MiniMax-M4 技术报告，§2.1、§3](https://github.com/MiniMax-AI/MiniMax-M4/blob/main/docs/MiniMax_M4_Technical_Report.pdf)
 
 ## MSA2 Architecture
 

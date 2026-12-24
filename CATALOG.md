@@ -11,6 +11,7 @@
 - [DeepSeek-V3.2-Exp: Boosting Long-Context Efficiency with DeepSeek Sparse Attention](Papers/01_Attention/DeepSeek-DSA/deepseek-v3-2-exp.md)
 - [IndexCache: Accelerating Sparse Attention via Cross-Layer Index Reuse](Papers/01_Attention/IndexCache/indexcache.md)
 - [MiniMax Sparse Attention](Papers/01_Attention/MiniMax-MSA/minimax-sparse-attention.md)
+- [MiniMax Sparse Attention 2: Hardware-Efficient Long-Context Modeling at Frontier Scale](Papers/01_Attention/MiniMax-MSA2/minimax-sparse-attention2.md)
 - [Fast Transformer Decoding: One Write-Head is All You Need](Papers/01_Attention/MQA/fast-transformer-decoding.md)
 - [A Survey of Efficient Attention Methods: Hardware-efficient,  Sparse, Compact, and Linear Attention](Papers/01_Attention/Surveys/a-survey-of-efficient-attention-methods.md)
 - [Attention Is All You Need](Papers/01_Attention/Transformer/attention-is-all-you-need.md)
