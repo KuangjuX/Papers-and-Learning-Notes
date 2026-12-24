@@ -72,13 +72,67 @@ MFlashKV 与 [HiSparse](../HiSparse/hisparse.md) 在顶层共享同一方向—�
 
 | 维度 | HiSparse（HBM + 本机 Host DRAM） | MFlashKV（HBM + 跨节点分离式 SSD 池） |
 | :--- | :--- | :--- |
-| 模型耦合 | 黑盒模型，不改模型也不压缩索引 | 联合训练 2-layer pre-MoE lookahead、4× Softmax Pool FP4 索引（缩小 14.2×）与 16-token = 4 KiB 页对齐 shared-KV（§5） |
+| 模型耦合 | 黑盒模型，不改模型也不压缩索引 | 续训时先启用 2-layer pre-MoE lookahead，再启用 4× Softmax Pool。压缩索引采用 FP4（缩小 14.2×），主分支 shared-KV 按 16-token = 4 KiB 页对齐（§5） |
 | 预取机制 | 以目标层同步取回为主；精确预取依赖模型恰好存在跨层共享选块（anchor 层自身无法预取） | 每层（$\ell \ge 2$）原生提前 1.5 层给出独立且最终的 Top-$k$，无二次索引与纠偏读（§5.1–§5.2） |
 | 缓存与冷启动 | Per-request per-layer 独立固定分区，无 prefill 预热 | 单卡无分区 Global Exact-LRU 池 + Prefill 尾部 Top-$k$ RDMA 预热（§6） |
 | 缺页 I/O 路径 | 单个同步融合 CUDA resolve kernel 内直接由 GPU 线程拷贝 pinned host DRAM | 拆分 Planner + `issue`（单边 RDMA 写远端 NVMe SQ/doorbell 后即退出）+ `finish`，两个 kernel 之间无需 GPU 常驻轮询，远端无需 CPU 代理（§7） |
 | 集群扩展与容量 | 单机本地 DRAM 孤岛，换节点会重复缓存前缀并迫使调度绑定原节点 | 全集群共享分离式 SSD 池，任意 decode rank 均可拉取任意会话历史，解耦容量与计算（§4.1、§8.2） |
 
 在 §8.1–§8.2 的对照实验中，作者构造了比原生 HiSparse 更强的基线 `MFlashKV (DRAM)`（复用 MFlashKV 的 2 层前瞻与全局 LRU，仅将 SSD 池替换为每 decode 节点 1.4 TB pinned Host DRAM 并以 HiSparse 式 GPU copy kernel 读取）：在 1,152 并发会话时各节点 1.4 TB DRAM 即饱和（42.9K tok/s），且跨节点无池化导致前缀亲和调度引发 DP rank 负载不均；MFlashKV 借助分离式 SSD 池在同一负载下达 47.6K tok/s（读等待 0.8%），并继续扩展至 1,920 并发、53.8K tok/s（25 ms 中位 TPOT 目标下比 DRAM 基线高 25%）（§8.2，Table 3，p.23）。关于为何不保留 Host DRAM 作为中间层，§9（p.29）指出离散 GPU 命中 Host DRAM 仍受限于 PCIe 带宽，当 SSD 盘数与并发读足够多时，SSD 阵列可逼近同一 PCIe 带宽上限；一旦协同设计将 SSD 读延迟隐藏于计算窗口内，省去单位成本高约 22 倍的 Host DRAM KV 层即可显著简化架构。
+
+## Two-Layer Lookahead
+
+### Index Branch
+
+第 10 层刚做完 attention，第 12 层的输入还要经过两个 MoE 和一次 attention 才能得到。此时要启动第 12 层的 SSD 预取，必须先知道它会读哪些历史块。MFlashKV 把**第 12 层自己的索引 Q、K 投影**接到第 10 层 attention 残差相加之后、MoE 之前。历史 token 也走过这条路径，所以第 12 层的历史索引键已经在 HBM 中，可以立即打分。
+
+![第 ℓ 层索引分支读取早两层的残差，主注意力直接消费选出的块 ID](./images/figure-7.png)
+
+[MFlashKV Figure 7、式 (3)，pp.12–13](https://arxiv.org/pdf/2612.09588#page=12)。沿图中下方虚线看，第 $\ell$ 层取早层残差 $x_{\ell-2}^{\mathrm{pre}}$，用自己的 RMSNorm、投影和位置编码 $f_\ell^Q,f_\ell^K$ 生成当前 token 的索引向量。$\operatorname{sg}$ 表示停止梯度。
+
+$$
+q_\ell^{\mathrm{idx}}=f_\ell^Q(\operatorname{sg}(x_{\ell-2}^{\mathrm{pre}})),\qquad
+k_\ell^{\mathrm{idx}}=f_\ell^K(\operatorname{sg}(x_{\ell-2}^{\mathrm{pre}})).
+$$
+
+当前索引 Q 与历史压缩索引键匹配，取每个 16-token 块在 16 个索引头和块内压缩键上的最大点积，选出 128 个块。当前索引 K 则加入后续池化所用的键序列。图中左侧的主分支仍等到第 $\ell$ 层才用本层输入生成主 Q 和新 KV。新 KV 留在本地，历史 KV 按提前确定的块 ID 读取。**到达目标层后不再选第二次**，因此漏掉的关键块也没有纠偏读来补救。
+
+### Lookahead Training
+
+早层残差含有多少检索信息，可以先固定索引参数，只换输入。按目标层归一化后，早层与目标层表示的余弦相似度可达 0.85，部分超过 0.90。直接换成提前两层的 pre-MoE 残差时，典型层仍能选中原集合的 84%，但早期检查点的 RULER-32K 多键检索（MK）准确率从 81.8% 降到 70.2%，同长度的 QA2 仅从 50.8% 降到 50.0%。[MFlashKV §3，Figure 5](https://arxiv.org/pdf/2612.09588#page=9) · [MSA2 §3.3.2，Table 5](https://arxiv.org/pdf/2612.07395#page=17)
+
+表示相似、选块重合与检索成功是三个不同的问题。索引器原先用目标层输入训练，中间几次残差更新即便对整体方向影响小，也可能改变投影后相近块的排名。**块重合率对每个块等权，检索任务对各块的依赖却可能相差很大。** 例如只交换第 128 和 129 名，重合率仍有 $127/128 \approx 99.2\%$。若出局块是唯一含答案的历史块，这一层就无法直接读到它。这是解释指标差异的假设例子，实验没有逐块归因。
+
+适应训练保留目标层作为教师。图 7 上方的 KL 路径只在训练时使用。第 $\ell$ 层主注意力在入选 token 上算完后，将 128 个主头按每 8 个一组平均注意力概率，得到 16 份停止梯度的教师分布。各索引头用 KL 拟合对应组，另用跨头 LSE 正则让不同头的原始分数可以直接比较。这样可以训练连续分数，无需对离散的 Top-$k$ 操作求导。未入选块没有直接监督，训练也不要求复刻切换前的块 ID。[MSA2 §3.2.2，式 (9)–(12)](https://arxiv.org/pdf/2612.07395#page=10)
+
+KL 梯度只更新索引分支，不传回早层残差或共享的 RMSNorm 权重。主干继续按语言模型目标训练。作者在第 14,500 步切换输入，保留索引投影与归一化权重、优化器状态、学习率计划和 KL 系数，无需重新预热。后续才启用 4× Softmax Pool，届时将教师概率按窗口求和，改做窗口级蒸馏。[MFlashKV §5.5](https://arxiv.org/pdf/2612.09588#page=15)
+
+![切换前后的语言模型损失、梯度范数与 RULER 多键检索准确率，横轴为相对切换点的训练 token 数](./images/msa2-figure-6.png)
+
+[MSA2 Figure 6，§3.3.3](https://arxiv.org/pdf/2612.07395#page=17) 与 [MFlashKV Tables 4–5](https://arxiv.org/pdf/2612.09588#page=26)。这组续训使用后期长上下文检查点，与上面的免训练实验起点不同。切换后相同批次的 LM loss 平均只增加 0.002，梯度范数短暂上升后回落。32K MK 在首次评测已追平切换前的 100%。图 (c) 的 128K MK 更能看出适应过程。
+
+| 评测时点 | 切换后累计训练量（按图估读） | RULER-128K MK |
+| --- | ---: | ---: |
+| 切换前最近一次 | — | 98.0% |
+| 首次评测（第 15,000 步） | 约 130B tokens | 97.6% |
+| 第二次评测 | 约 270B tokens | 约 98.4% |
+| 第 17,500 步 | 约 800B tokens | 99.8% |
+
+第二次评测已经超过切换前的 98.0%。离散评测只能说明到这个时点已经恢复，无法确定最低训练量。这些 token 属于原训练计划中的整段续训。论文未报告不开前瞻时达到相同质量所需的对照训练量，因此无法从曲线折算前瞻额外消耗的 GPU 小时。
+
+### Lookahead 与 IndexShare
+
+以第 12 层为例，[IndexShare（IndexCache）](../../01_Attention/IndexCache/indexcache.md) 传给后续层的是**选好的位置**，前瞻传给目标层索引器的是**用于选块的残差**。假设第 10–13 层按一组共享，第 10 层运行一次索引，另外三层跳过扫描。四层仍各自读取这些位置上的主 KV，独立计算注意力。
+
+| 同一 query 的第 10–13 层 | IndexShare（四层共享示例） | 2-layer lookahead |
+| --- | --- | --- |
+| 索引扫描与缓存 | 一次扫描，只保留组首层的索引键 | 四次扫描，各层保留独立索引键 |
+| 训练时的检索需求 | 一个索引器兼顾四层，固定预算下各层可能争用候选位置 | 各层独立选块，但只能利用早两层已有的信息 |
+| 历史 KV 预取 | 组首层选完后可预取后三层，组首自身仍要等选块 | 四层分别从第 8–11 层的 pre-MoE 状态启动选块 |
+
+[GLM-5.2 模型卡](https://huggingface.co/zai-org/GLM-5.2) 将 IndexShare 链接到 IndexCache。[IndexCache §3.2，命题 1](https://arxiv.org/pdf/2603.12201#page=6) 证明，训练版对多层分别计算 KL，索引器得到的梯度等价于拟合这些层的平均注意力分布。即使拟合完全准确，若两层各自只需要一个不同的块，共享 Top-1 也只能满足其中一层。
+
+[MSA2 附录 D，p.44](https://arxiv.org/pdf/2612.07395#page=44) 中，相邻层在 32K 历史下仍有超过 60% 的选块重合率，直接复用前层位置却使多键检索准确率接近零。这个实验只检验了 MiniMax 模型上的免训练直接复用，不能据此判断经过[共享分组搜索或多层蒸馏](https://arxiv.org/pdf/2603.12201#page=5)的模型表现。
 
 ## MFlashKV Cache Planner
 
