@@ -11,7 +11,7 @@ date: 2026
 
 # MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving
 
-多轮智能体在推理与工具调用间累积数百 K token 的上下文历史，稀疏注意力虽将单步计算限定在固定块预算内，但相关块跨轮次与解码步动态变化，仍须保留完整 KV 历史（§1–§2，pp.3–6）。MFlashKV 通过模型–存储协同设计，在不含主机 DRAM 缓存层的 **HBM–SSD 两级存储**上服务块稀疏注意力：以训练适配的 2 层前瞻提前暴露每层最终读集合，以 4× Softmax Pool + FP4 压缩将全历史索引留在 HBM，以 4 KiB 页对齐的 shared-KV、全局精确 LRU 缓存规划与 GPU 驱动跨节点 RDMA–NVMe 引擎将缺页读取隐藏在层间计算之内。[MFlashKV 原文，§4–§8](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf) · 关联笔记：[MiniMax-M4（MSA2）](../../05_Model_Architecture_and_Reasoning/MiniMax-M4/minimax-m4.md) · [HiSparse](../HiSparse/hisparse.md)
+多轮智能体在推理与工具调用间累积数百 K token 的上下文历史，稀疏注意力虽将单步计算限定在固定块预算内，但相关块跨轮次与解码步动态变化，仍须保留完整 KV 历史（§1–§2，pp.3–6）。MFlashKV 通过模型–存储协同设计，在不含主机 DRAM 缓存层的 **HBM–SSD 两级存储**上服务块稀疏注意力：以训练适配的 2 层前瞻提前暴露每层最终读集合，以 4× Softmax Pool + FP4 压缩将全历史索引留在 HBM，以 4 KiB 页对齐的 shared-KV、全局精确 LRU 缓存规划与 GPU 驱动跨节点 RDMA–NVMe 引擎将缺页读取隐藏在层间计算之内。[MFlashKV 原文，§4–§9](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf) · 关联笔记：[MiniMax-M4（MSA2）](../../05_Model_Architecture_and_Reasoning/MiniMax-M4/minimax-m4.md) · [HiSparse](../HiSparse/hisparse.md)
 
 ## MFlashKV Overview
 
@@ -78,7 +78,7 @@ MFlashKV 与 [HiSparse](../HiSparse/hisparse.md) 在顶层共享同一方向—�
 | 缺页 I/O 路径 | 单个同步融合 CUDA resolve kernel 内直接由 GPU 线程拷贝 pinned host DRAM | 拆分 Planner + `issue`（单边 RDMA 写远端 NVMe SQ/doorbell 后即退出）+ `finish`，两个 kernel 之间无需 GPU 常驻轮询，远端无需 CPU 代理（§7） |
 | 集群扩展与容量 | 单机本地 DRAM 孤岛，换节点会重复缓存前缀并迫使调度绑定原节点 | 全集群共享分离式 SSD 池，任意 decode rank 均可拉取任意会话历史，解耦容量与计算（§4.1、§8.2） |
 
-在 §8.1–§8.2 的对照实验中，作者构造了比原生 HiSparse 更强的基线 `MFlashKV (DRAM)`（复用 MFlashKV 的 2 层前瞻与全局 LRU，仅将 SSD 池替换为每 decode 节点 1.4 TB pinned Host DRAM 并以 HiSparse 式 GPU copy kernel 读取）：在 1,152 并发会话时各节点 1.4 TB DRAM 即饱和（42.9K tok/s），且跨节点无池化导致前缀亲和调度引发 DP rank 负载不均；MFlashKV 借助分离式 SSD 池在同一负载下达 47.6K tok/s（读等待 0.8%），并继续扩展至 1,920 并发、53.8K tok/s（25 ms 中位 TPOT 目标下比 DRAM 基线高 25%）（§8.2，Table 3，p.23）。关于为何不保留 Host DRAM 作为中间层，§9（p.29）指出离散 GPU 命中 Host DRAM 仍受限于 PCIe 带宽，当 SSD 盘数与并发读足够多时，SSD 阵列可逼近同一 PCIe 带宽上限；一旦协同设计将 SSD 读延迟隐藏于计算窗口内，省去单位成本高约 22 倍的 Host DRAM KV 层即可显著简化架构。
+在 §8.1–§8.2 的对照实验中，作者构造了比原生 HiSparse 更强的基线 `MFlashKV (DRAM)`（复用 MFlashKV 的 2 层前瞻与全局 LRU，仅将 SSD 池替换为每 decode 节点 1.4 TB pinned Host DRAM 并以 HiSparse 式 GPU copy kernel 读取）；其容量天花板、跨节点负载均衡劣势与完整端到端对比见[下文 Evaluation](#evaluation)，不设中间 Host DRAM 层的硬件依据见[Hardware Architecture Discussion](#hardware-architecture-discussion)。
 
 ## Two-Layer Lookahead
 
@@ -250,3 +250,79 @@ $$
 | 整层结束，500 μs 启动 | 500 | 580 | 80 | 580 |
 
 在这个例子里，立即启动让 KV 比 MoE 尾部启动早 50 μs 就绪，attention 却晚了 50 μs。两种调度都让 KV 赶上了计算，继续抢时间搬页只会增加余量。若把 `finish` 推迟到整层结束，又会把 80 μs 的搬运与检查全部留给下一层等。**选择启动点的目标是让两条路径尽早汇合。**
+
+## Evaluation
+
+### End-to-End Serving Performance
+
+端到端评测在多节点 PD 分离集群上服务 3T 级 MiniMax-M4：3 个 Prefill 实例采用流水线并行，1 个 Decode 实例跨 16 路 DP attention 与 EP MoE；配 5 层 draft model 每步提议 7 tokens（各系统统一模拟每 draft token 接受概率 0.8 至首次拒绝，均值接受 4.16 tokens/step）。所有系统统一使用 90% GPU HBM 存放权重与 KV，完整历史分布于 4 节点共 32 块 NVMe SSD（QD 1,024、RR 仲裁）。工作负载闭环回放 429 条真实 DeepSWE 编程智能体会话（10 副本共 51,225 次请求，按记录的思考时间触发下一轮），均值 prompt 长 114.4K tokens（113.8K 历史 + 0.65K 新输入），均值生成 0.77K tokens。所有基线共用同一适配后模型（§8.1，Table 2，pp.21–22）。
+
+![768、1,152、1,536 与 1,920 并发会话下的端到端服务指标](./images/figure-13.png)
+
+MFlashKV Figure 13（§8.2，p.22）。随着并发会话数递增，运行中请求的 KV 依次超出各存储层级容量：
+
+* **768 会话（可装入 HBM）**：MFlashKV 输出吞吐达 **38.5K tok/s**，为 All-HBM（38.8K）的 **99.3%**，中位 TPOT 持平（14.2 ms），读等待仅 **1.7%**；同盘的 Janus 因预测缺失后的纠偏读落在关键路径，读等待高达 **23.4%**，吞吐仅 22.6K（MFlashKV 吞吐为其 **1.71×**、中位 TPOT 降 **48.9%**）。Janus 的 Mean BS 更高（39.2）源于闭环下解码过慢导致请求滞留。
+* **1,152 会话（超出 HBM、填满 Host DRAM）**：每 rank 常驻历史约 7.7M tokens，超过 5.45M-token HBM 池（仅够约 48 个均值 114K 请求）。All-HBM 因被驱逐历史被迫重算而打满 prefill，吞吐跌至 **2.1K tok/s**；HiCache 600 s 内从 Host DRAM 恢复 29.9 TB（约 3.1 GB/s/rank），batch 增 1.6× 但中位 TPOT 同步增 1.58×（23.3 ms），吞吐停留在 **38.6K tok/s**；`MFlashKV (DRAM)` 填满每节点 1.4 TB DRAM（**42.9K tok/s**），且各节点 DRAM 隔离迫使调度器因前缀亲和将请求集中到原节点，造成 DP rank 负载不均。MFlashKV (SSD) 仅将活跃工作集留于 HBM，batch 扩 1.50×（50.7）而中位 TPOT 仅升 20.3%（17.1 ms），吞吐提升 23.6% 至 **47.6K tok/s**（完成率 58.4 req/s，读等待 **0.8%**）。
+* **1,536 与 1,920 会话（超出 DRAM，仅 SSD 可扩展）**：MFlashKV 均值 batch 扩至 78.8，吞吐升至 **53.8K tok/s**（完成率 **70.0 req/s**），较 Janus（35.7K tok/s、42.9 req/s）吞吐高 **1.5–1.6×** 且中位 TPOT 约减半（23.1 vs 45.9 ms）。更大 batch 拉长了前序计算窗口（尤其是早期 dense 层之后），使读等待进一步降至 **0.3%（1,536）** 与 **0.2%（1,920）**（§8.2，pp.22–23）。
+
+| System | ≤20 ms 中位 TPOT 最高吞吐（K tok/s） | ≤25 ms 中位 TPOT 最高吞吐（K tok/s） | 瓶颈（Bounded by） |
+| :--- | :---: | :---: | :--- |
+| All-HBM | 38.8 | 38.8 | HBM capacity |
+| HiCache | 38.5 | 38.6 | Step time |
+| MFlashKV (DRAM) | 42.9 | 42.9 | DRAM capacity |
+| Janus | – | – | Read stalls |
+| **MFlashKV (SSD)** | **47.6** | **53.8** | 仅受限于所测最大负载（≤25 ms 下为 DRAM/HiCache/HBM 的 **1.25× / 1.39× / 1.39×**） |
+
+MFlashKV Table 3（§8.2，p.23）。
+
+![固定批次解码的吞吐、SSD 读流量、层 32 读取窗口与缓存配额扫描](./images/figure-14.png)
+
+MFlashKV Figure 14（§8.2–§8.3，p.24）。固定每 rank 请求数以剥离容量因素（panel (d) 的配额扫描见上文 [Global Exact-LRU Pool](#global-exact-lru-pool)）：
+
+* **(a) 等 batch 吞吐**：同 batch（10–40）下 MFlashKV 达 All-HBM 吞吐的 **95.1%–97.5%**；在 40 与 64 处反超 `MFlashKV (DRAM)` 1.9% 与 4.1%；随后突破 DRAM 的 64 上限扩至 128 req/rank 达到 **59.1K tok/s**（比 DRAM 最佳 51.2K 高 15.5%）。
+* **(b)–(c) SSD 需求与重叠余量**：BS 10 → 128 时，去重 miss 率从 <0.9% 升至 **2.32%**，单步每 rank 读量从 5.9 MB 增至 **205.9 MB**；在 Layer 32 上，KV fetch 耗时在所有 batch 规模下均短于重叠计算窗口，数据始终**早于 attention 需求 0.12–0.28 ms 就绪**。
+
+### Fetch Schedule Ablation
+
+![64K 与 8K 缓存配额下五种预取调度的单步时间拆解](./images/figure-15.png)
+
+MFlashKV Figure 15（§8.3，p.25）。固定 64 请求/rank（均值 114K tokens、512 decode steps、每步接受 4 tokens）及完全相同的选块集合 $I_\ell$，仅改变计算与读取时机：
+
+* **MFlashKV（完整 1.5 层窗口）**：将 28–31 ms 的选块、规划与读盘隐藏于计算之后，仅暴露 **2.2–2.4 ms**（其中暴露 KV 读仅 **0.59 / 0.86 ms**，panel (c)），模型计算与通信占比达 **97.1% / 97.2%**（步长 77.5 / 84.5 ms）。
+* **No lookahead / 0.5-layer lookahead**：无前瞻时步长为 **1.30×（100.7 ms） / 1.59×（133.9 ms）**；仅把选块藏进源 MoE 块（0.5-layer）只消去 5.6 ms 暴露索引，但规划与读盘仍串行（暴露 KV 读 10.83 / 37.62 ms），步长仍达 **1.23× / 1.52×**，说明读取必须占据中间整层。
+* **Janus（$d = 1, 2$）最慢（1.37× / 1.64×，105.8 / 138.9 ms）**：一方面，二次精确选块、规划与纠偏读仍停留在关键路径，暴露 **25.5 ms（64K）** 与 **33.5–35.9 ms（8K）**（暴露 KV 读占 9.4–9.7 ms 与 19.0–22.1 ms）；另一方面，约占总读字节 70% 的预测读与模型 kernel 并发竞争，在 8K 下使 **attention 慢 1.5×、MoE 慢 1.3×**，且先完成纠偏读的 rank 还须在 MoE dispatch/combine 处等待最慢 rank，拉长了图中模型计算通信段本身。
+
+### Model Quality and Adaptation
+
+论文分三个阶段验证 2-layer pre-MoE lookahead（2-M）与 4× Softmax Pool 对模型质量的影响（§8.4，Table 4–6，pp.25–27）：
+
+* **Training-free 敏感度（Table 4，早期未适配 32K 预训练 checkpoint）**：仅开启 lookahead（1-A / 2-M / 2-A）几乎不伤语言建模 PPL（1.19568 → 1.19585–1.19601）与 SWE-bench（24.75% → 23.94%–25.76%），退化集中在多键检索（RULER-32K MK 从 81.8% 降至 74.8% / 70.2% / 70.0%）。仅开启 4× 压缩时，均匀 **AvgPool 导致检索崩盘**（MK 81.8% → **28.2%**、变量追踪 VT 99.1% → **60.5%**），而用离线 query-mean 探针初始化的 **Softmax Pool** 避免了崩溃（VT 90.2%、MK 53.2%）。两者直接叠加不续训时 PPL 与 SWE 仍稳，但 MK 叠降至 32.8%，说明单项有界退化适合中训切换，叠加需靠分阶段续训恢复。
+* **两阶段中训切换与恢复（Table 5，不重置优化器状态与学习率调度）**：切换期间 LM loss 保持连续（lookahead 同批 loss 仅差 0.002），梯度范数短暂尖峰后回落。启用 2-M lookahead 后 RULER-32K MK 维持 100.0%，128K MK 从 98.0% 微降至 97.6% 后恢复至 **99.8%**；随后启用 4× Softmax Pool，在约 **420B tokens** 续训内 RULER-256K（79.5 → 76.8 → **79.9**）、RULER-512K（78.5 → 70.2 → **78.2**）与 LongBio-512K（71.7 → 64.6 → **72.1**）全面恢复或小幅反超，MRCR-512K 保持稳定（10.5 → 10.8）。
+* **Post-SFT 下游能力（Table 6，同配方微调）**：
+
+| Benchmark | Context (P50 / P95) | Baseline | Lookahead Only | MFlashKV |
+| :--- | :---: | :---: | :---: | :---: |
+| AIME | 6.5K / 58K | 87.39 | **91.32** | 88.52 |
+| MMMU-Pro | 2.9K / 25K | 73.86 | **74.23** | 73.37 |
+| DeepSWE | 294K / 440K | 40.22 | 40.22 | **43.48** |
+
+MFlashKV 在短/中上下文基准（AIME、MMMU-Pro）与 Baseline 持平（−0.49 至 +1.13 个百分点），而在重度触发稀疏选块的长轨迹编程基准 DeepSWE 上比 Baseline 与仅 Lookahead 高出 **+3.26 个百分点**。
+
+## Hardware Architecture Discussion
+
+### Why Two-Tier HBM–SSD Without a Host-DRAM L2 LRU
+
+MFlashKV 舍弃 HBM → Host DRAM（L2 LRU）→ SSD 三级架构、直接采用 HBM–SSD 两级存储，依据来自硬件带宽边界、成本容量比与系统复杂度三方面：
+
+* **PCIe 带宽上限一致，延迟优势已被隐藏（§8.2、§9，p.29）**：离散 GPU 即使命中 Host DRAM，数据仍须经 PCIe 传输；同等 PCIe 代际下，最窄链路的 lane 数决定带宽天花板，足够盘数与并发读可使 SSD 阵列逼近同一上限。由于前瞻协同设计已将端到端读等待压至 **0.2%–1.7%**（Layer 32 提前 0.12–0.28 ms 就绪），插入 L2 DRAM 几乎换不来步长收益。
+* **成本与跨节点池化劣势（§1–§2、§8.2）**：Host DRAM 单位容量成本约是 SSD 的 **22 倍**（10–34 美元/GB vs 1.25 美元/GB），且两节点同时暂停的 1,700–4,000 个智能体会话需 9.4–21.9 TB（超单机 4 TB DRAM 2.4–5.5×）。此外本机 DRAM 无法跨节点池化，会迫使调度器因前缀亲和将请求绑定原节点而引发 DP rank 负载失衡。
+* **控制面与执行图复杂度代价（AI 推演）**：引入 L2 DRAM LRU 要么交由 CPU 管理（每层将 miss list 同步回主机查表，破坏 §7.2 的 CUDA Graph 无中断重放与异步超前 CPU 调度），要么交由 GPU 维护二级元数据并在图内分叉出“PCIe 本机拷贝 / 跨节点 RDMA–NVMe + 回填 DRAM”双路径，为极小残余读等待付出不成比例的复杂度。只有当 SSD 延迟无法被计算窗口隐藏时（如无法改模型做 2 层前瞻、盘数或 PCIe 通道严重不足，或 HBM 配额被压至 4K–6K 以下导致 miss 暴增），L2 DRAM 缓存才会重新具备显著价值。
+
+### Host-Attached vs. NIC-Attached SSDs
+
+![八卡服务器中 Host-attached SSD 与 NIC-attached SSD 的 PCIe 互联拓扑对比](./images/figure-18.png)
+
+MFlashKV Figure 18（§9，pp.29–30）。
+
+* **(a) Host-attached SSDs 的局限**：现有 8-GPU 服务器中，8 块 ×4 NVMe SSD 仅提供 **32 条 PCIe lanes**，而 8 张 ×16 GPU 对外暴露 **128 条**——同等 PCIe 代际下 SSD 聚合峰值带宽只有 GPU 访问 Host DRAM 通道的 **1/4**；且 GPU 配对 NIC 访问宿主机直连 SSD 须绕经 CPU root complex 跨到存储分支，拉长传输路径。
+* **(b) Proposed NIC-attached SSDs**：论文提议从每张与 GPU 配对的 NIC 上的 PCIe switch 引出 16 条下行通道直连 **4 块 ×4 NVMe SSD**，8 组共可在单台 8 卡机挂接最多 **32 块 SSD**（128 条 SSD lanes，与 GPU 侧 1:1 匹配）。开启 PCIe peer routing 后，SSD 经板载与机内 PCIe switch 直达 GPU/HBM，彻底绕过 CPU root complex，并允许按负载自由配比 SSD 与 GPU 数量。
