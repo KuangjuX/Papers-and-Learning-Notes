@@ -166,7 +166,25 @@ MFlashKV Figure 11（p.18）。$Q = 32\text{K}$、单请求独立分区回放，
 
 ## GPU-Driven KV Prefetch
 
-**没有常驻轮询，GPU 怎么知道何时启动 `finish`？** 执行图可以按模型计算进度启动检查，SSD 无需先发通知。第 $\ell$ 层的选块与缓存规划在第 $\ell-2$ 层的 MoE 期间展开，规划器提前把缺页及目标槽位写入设备内存。即使每步缺页数变化，运行时也能重放同一张图。只要请求已经提交、目标槽位可安全写入，取回这些块就不依赖第 $\ell-1$ 层专家 GEMM 的结果。真正需要同时等计算结果和 KV 的是第 $\ell$ 层 attention（§5.2、§7.2）。
+缓存规划器在 `Emit` 阶段输出本层每个 distinct miss 的 LBA 与已预留 HBM 槽位后，跨节点 I/O 引擎需要同时满足三条约束（§7，p.19）：（1）**有界的跨节点批量延迟**，确保整批（含最慢远端盘）落入层 $\ell - 1$ 窗口，不能在两端引入每 I/O 的 CPU 软件代理；（2）**在途零 GPU 算力争抢**，不能如同步 lock-step 方案在远端读取期间用轮询线程占死 SM；（3）**在设备执行图内由 GPU 直接发起**，避免每层把缺页列表拷回主机再提交 I/O 而打断 CUDA Graph 与异步 CPU 调度。MFlashKV 通过**GPU 直驱远端 NVMe 队列**与 **`issue`/`finish` 拆分异步协议**满足这三点。
+
+### GPU-Driven NVMe Queues
+
+* **全单边 RDMA 的零 CPU 数据路径（§7.1，p.19）**：初始化时由存储端内核模块为 SSD 创建 NVMe 提交/完成队列（SQ/CQ），每个 SQ 条目配一个 4 KiB staging slot，并为每对队列向 RDMA 暴露 5 块注册区域：`SQ`、`CQ`、`Staging Buffer`（位于 pinned host memory 或存储节点 GPU HBM）、4 字节 `SQ-tail doorbell` 与 4 字节 `CQ-head doorbell`。Staging 容量仅由队列深度决定，与 KV 历史长度无关（深度 256 需 1 MiB payload staging 与 20 KiB SQ/CQ）。数据路径上，Serving GPU 经设备侧网络接口驱动本地 RNIC，以标准单边 RDMA Write 将命令写入远端 SQ，再以 RDMA Write 写远端 `SQ-tail doorbell`——该写操作经远端 RNIC 作为 **PCIe P2P 寄存器写**直达 SSD 控制器，触发 SSD 自主经 PCIe DMA 取走命令并读页入 staging。两端 CPU 仅负责初始化、注册与恢复，数据路径全程无远端 CPU 轮询循环、软件 target 或转发代理。
+* **独占队列对与 4 KiB 跨盘条带化（§7.1，p.19）**：每张 GPU 在其访问的每块 SSD 上拥有独占的 NVMe 队列对，可无锁并发提交命令并独立分配 staging slot，扩容存储节点无需增加 CPU 代理。历史 KV 按 4 KiB 粒度条带化分散在多块 SSD 上，I/O 引擎按目标 SSD 对缺页分组并行提交，防止单盘成为整批尾延迟瓶颈。
+
+### Split I/O Protocol and Graph Capture
+
+![跨节点读请求从提交到 KV 在 HBM 可见的时序](./images/figure-12.png)
+
+MFlashKV Figure 12（§7.2，p.20）。将每批读取拆为 `issue`（层 $\ell - 2$ 末）与 `finish`（层 $\ell$ 消费前）两个独立 kernel，利用 1 层提前量同时实现合批摊薄与释放中间算力：
+
+* **`issue` 有序批量提交（❶–❷）**：GPU 线程按目标队列为每个 distinct miss 构造 64 字节 NVMe 读命令（指定 4 KiB 起始 LBA 与对应 staging slot 的 DMA 地址），并向每个队列提交**单条有序 RDMA 工作请求链**：（1）RDMA Write 整批命令至远端 SQ tail；（2）对远端 SQ 区域执行 **8 字节 RDMA Read 回读**；（3）带 fence 的 RDMA Write 写远端 `SQ-tail doorbell`。回读加 fence 强制保证 SQ 命令全局可见后才响门铃，随后 `issue` 立即返回，释放 GPU SM 供层 $\ell - 1$ 计算，SSD 在后台自主完成取命令、读 4 KiB 页入 staging 与写 CQE（❸–❺）。
+* **`finish` 融合拉数与校验回收（❻–❽）**：靠近消费层时，`finish` 向每个队列提交**第二条融合 RDMA 链**——先读未决 CQ 条目，紧接带 fence 的 RDMA Read 将 staging 中的 4 KiB 页拉入 HBM 预留槽位（❻），常态下将查完成与搬数据合为一次往返。协议按 command ID、phase 与 status 核验 CQE（SSD 保证先写数据后发 CQE），确认可见后写一次 `CQ-head doorbell` 批量回收槽位（❼）；服务该层的全部队列就绪后，attention 开算（❽）。
+* **与异步 CPU 调度及 CUDA Graph 兼容（§7.2，pp.20–21）**：规划器将每步变长的缺失块 ID、LBA 与目标槽位直接写入设备内存，`issue` 从显存直接读取，无需主机以 launch 参数传入或做每层 D2H 拷贝，因而可在缺页数动态变化时持续重放同一张 CUDA Graph，同时让主机 CPU 脱离逐层关键路径，继续超前执行下一批调度与后处理。
+* **新 KV 写回复用同一协议（§7.2，p.21）**：每层完成后，新填满的 16-token（4 KiB）块复用与读相同的提交链异步写回 SSD，仅在链头前置一次 payload 上传至 staging slot，使后续 fenced readback 自动将 payload 与 SQ 命令一同排序在门铃之前。写回使用与关键路径读隔离的低优先级队列并限制在途写上限，未满 16 tokens 的 tail 块继续 pin 在 HBM；每次写回带 **FUA（Force Unit Access）** 标志，须收到有效 NVMe CQE 方确认落盘。
+
+**没有常驻轮询，GPU 怎么知道何时启动 `finish`？** 执行图可以按模型计算进度启动检查，SSD 无需先发通知。只要请求已经提交、目标槽位可安全写入，取回这些块就不依赖第 $\ell-1$ 层专家 GEMM 的结果，真正需要同时等计算结果和 KV 的是第 $\ell$ 层 attention（§5.2、§7.2）。
 
 [官方读示例](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/examples/cuda/read.cc#L15-L18)在同一条流上连续调用 `submit_batches` 和 `finish_batches`。[外层代码](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/examples/cuda/common.hpp#L108-L115)把两者捕获进同一张 CUDA Graph，一次提交整张图。图中没有模型计算隔开它们，所以 `issue` 一退出，`finish` 就可以执行。可见 CUDA Graph 本身不会自动推迟 `finish`。
 
@@ -189,9 +207,7 @@ attention_next_layer(compute);
 
 $X$ 只标记计算进度。把它移到 MoE 入口，`finish` 有整个 MoE 可以利用，但若 SSD 仍忙，GPU 会更早开始轮询。移到 MoE 尾部，可以让 SSD 多独立工作一段时间，同时给搬运留出最后一段通信窗口。若同流排成 `issue → 整层计算 → finish`，即使 SSD 早已读完，取回 KV 的工作也得等到整层结束才开始。[作者公开了传输核心](https://github.com/MiniMax-AI/MFlashKV/issues/13#issuecomment-7579149478)，未给出内部推理图中 $X$ 的具体位置。
 
-![跨节点读请求从提交到 KV 在 HBM 可见的时序](./images/figure-12.png)
-
-MFlashKV Figure 12（§7.2，p.20）。**No resident polling** 指 `issue` 返回到 `finish` 开始之间无需 GPU 持续查询这批请求。SSD 把页写入远端暂存区并发布完成项（CQE）后，数据仍需传回本地。若读已完成，`finish` 可用一条 RDMA 请求链取回 CQE 和 KV 页。公开 CUDA RoCE 实现（`839b452`）在 [`finish` 内部](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch_kernels.cu#L92-L101)检查两种完成状态。
+**No resident polling** 指 `issue` 返回到 `finish` 开始之间无需 GPU 持续查询这批请求。公开 CUDA RoCE 实现（`839b452`）在 [`finish` 内部](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch_kernels.cu#L92-L101)检查两种完成状态：
 
 1. [`await_nic`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/rdma.cuh#L162-L195) 轮询本地网卡完成队列，确认本轮 RDMA 操作完成。拿到远端 NVMe CQ 快照时，快照中可能还缺部分 SSD 完成项。
 2. [`finish_roce`](https://github.com/MiniMax-AI/MFlashKV/blob/839b4521682330b5d88a4cdbbef593831fce250f/src/cuda/batch.cuh#L112-L162) 检查快照，若本轮请求的完成项未收齐就重新发起 RDMA 读取，直到收齐、出错或超时。
@@ -204,11 +220,18 @@ MFlashKV Figure 12（§7.2，p.20）。**No resident polling** 指 `issue` 返�
 
 MFlashKV Figure 16（§8.5，pp.27–28）。(a)、(b) 使用单 GPU 从另一节点读取预读过的小工作集，每块 4 KiB，侧重传输和队列控制开销。(c) 测量并发模型计算受到的影响。
 
-* **(a) 批量提交与多盘并行**。单盘合批共用一次 SQ 尾门铃更新，读 1 块需 65.6 μs，读 64 块共 137.02 μs，摊到每块 2.14 μs。固定每盘 64 块，扩到 8 盘并行读取 512 块只需 176.13 μs。图中的 2.7× 以单块延迟为基准。
-* **(b) 完成调用耗时**。8 盘共读 150 块，三根柱子共用无间隔整批耗时中位数 110.11 μs 作分母。`issue` 耗时 16.22 μs（15%）。立即调用 `finish` 和人为间隔 500 μs 后调用 `finish` 的中位耗时分别为 91.52 μs（83%）和 43.01 μs（39%）。计时从调用开始，排除了间隔。两者之差不能直接当作轮询时间或端到端收益。
+* **(a) 批量提交与多盘并行**。单盘合批共用一次 SQ 尾门铃更新，读 1 块需 65.6 μs，读 64 块共 137.02 μs，摊到每块 2.14 μs（192 块为 3.9×）。固定每盘 64 块，扩到 8 盘并行读取 512 块只需 176.13 μs（2.7× 单块延迟），连续批处理下 8 盘吞吐达单盘 6.1×（76% 线性度）。对照真实服务负载，128 req/rank 每步读 205.9 MB，每卸载层约 760 块，均摊到 32 盘仅约 24 读/盘。
+* **(b) 完成调用耗时与链式提交收益**。8 盘共读 150 块，三根柱子共用无间隔整批耗时中位数 110.11 μs 作分母。`issue` 耗时 16.22 μs（15%）；若不采用单条链式提交而等 SQ 回读完成后再发门铃，提交中位耗时为 55.26 μs（链式提交加速 3.4×，背靠背整批延迟由 151.39 μs 降至 110.11 μs，降幅 27%）。立即调用 `finish` 和人为间隔 500 μs 后调用 `finish` 的中位耗时分别为 91.52 μs（83%）和 43.01 μs（39%）。计时从调用开始，排除了间隔。两者之差不能直接当作轮询时间或端到端收益。
 * **(c) 并发计算干扰**。为第 32 层预取相同的 KV 时，将 `finish` 从紧跟 `issue` 推迟到前向中的常规位置，第 31 层前向耗时中位数降低 16.0–75.2 μs（2.8%–5.6%）。折线是将单层节省量乘以 66 个卸载层得到的**估计值**（每步 1.1–5.0 ms），柱形是它占 SSD 方案实测每步耗时的比例（2.7%–4.4%）。
 
 这解释了 Figure 8 中 `finish` 为什么画在 MoE 尾部（AI 解读）。由 (c) 看，紧跟 `issue` 启动会拖慢同时运行的上一层。由 (b) 看，即使给 SSD 留出很长的独立工作时间，检查和搬运仍有开销，等到 MoE 全部结束才做就会推迟下一层。把 `finish` 放在尾部有机会兼顾两者。**500 μs 只是 (b) 的人为间隔，(c) 没有给出常规启动点，更没有证明 MoE 尾部最优。**
+
+![聚合带宽扩展性与跨节点并发批次服务延迟](./images/figure-17.png)
+
+MFlashKV Figure 17（§8.5，pp.28–29）。
+
+* **(a) 聚合带宽扩展**：单节点测试中每张 GPU 使用亲和 NIC、每块 SSD 配专用目标 NIC，在每盘 64 GiB 初始化窗口上每对 GPU–SSD 维持 2 个在途 batch × 4 QPs，从 1 盘扩至 8 盘带宽增长 **7.92×**（**99.0%** 线性效率）。
+* **(b) 跨节点并发延迟**：从 1 扩至 32 对 GPU/SSD（≤8 对访问本机 SSD，更大规模按均衡调度轮转远端节点；每张 GPU 以标称 1 ms 周期每次读 512 个随机 4 KiB 块 = 2 MiB，每对 4 QPs、QD 512、RR 仲裁，3 轮各 20,000 次实测）。从 1 对到 32 对，P50/P99 批次服务延迟仅分别增加 **6.6% / 4.4%**（8 对本地到 32 对跨节点仅增 **1.6% / 1.2%**）；522 万次测量调用零 I/O 或校验错误、无超过 5 ms 的服务时间。论文同时限定该结论的适用边界：定速发生器会跳过错过周期且从准入后开始计时，因此它证明的是准入后服务延迟稳定，而非线性持续吞吐或硬性模型截止期保证。
 
 ### Finish Scheduling and Attention Latency
 
